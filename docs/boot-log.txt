@@ -106,16 +106,16 @@ image restored from disk: generation 1
   PASS a forged handle is refused
 
 [6] speed: tree-walk against bytecode, same forms
-  control: one (fib 12) without rewind: 1961 us (correct)
+  control: one (fib 12) without rewind: 1938 us (correct)
   PASS tree-walk (fib 12) = 144
   PASS bytecode (fib 12) = 144
   (fib 12) x50 = 23k calls
-    tree-walk : 94 ms, 246420 calls/s
-    bytecode  : 37 ms, 616620 calls/s
+    tree-walk : 94 ms, 245984 calls/s
+    bytecode  : 38 ms, 604555 calls/s
   (+ 1 2) x20000
-    tree-walk : 1542353 forms/s
-    bytecode  : 1991397 forms/s
-  ratio: 129% of the tree-walk time
+    tree-walk : 1529203 forms/s
+    bytecode  : 2024107 forms/s
+  ratio: 132% of the tree-walk time
   PASS bytecode is faster on call-heavy code
   PASS bytecode stays within 20% on a one-form workload
 
@@ -152,7 +152,7 @@ image restored from disk: generation 1
 
 [9] what the machine is made of
   generations 8 (root 9, parent index 6), capabilities 1
-  cons cells 32668, symbols 34, closures 11, code blocks 16, constants 53
+  cons cells 32656, symbols 34, closures 11, code blocks 16, constants 53
 
 [10] a guest: a static Linux-ABI ELF in U-mode
   elf: 2 segments, 123 bytes, entry 2214592512
@@ -171,4 +171,4 @@ second syscall, same context
 root is generation 10
 
 eikon repl. type forms; (quit) leaves.
-> qemu-system-riscv64: terminating on signal 15 from pid 17474 (timeout)
+> qemu-system-riscv64: terminating on signal 15 from pid 20702 (timeout)

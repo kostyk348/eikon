@@ -18,6 +18,7 @@
 
 mod bytecode;
 mod eval;
+mod mmu;
 mod sched;
 mod store;
 mod trap;
@@ -654,6 +655,50 @@ fn checks(k: &Kernel) -> u32 {
     let _ = eval_str(k, "(print (root))");
     serial::write_str("\n");
 
+    serial::write_str("\n[11] isolation: Sv39 stops a guest that writes outside its window\n");
+    c.check(
+        "satp is in Sv39 mode (8) with the kernel page table",
+        mmu::mode() == 8,
+    );
+    let bad: &[u8] = include_bytes!("../assets/bad.elf");
+    let code_before = unsafe { core::ptr::read_volatile(0x8020_0000 as *const u64) };
+    match user::run(k, bad) {
+        Ok((code, wrote)) => {
+            let code_after = unsafe { core::ptr::read_volatile(0x8020_0000 as *const u64) };
+            serial::write_str("  hostile guest: exit=");
+            serial::write_num(code);
+            serial::write_str(", faults=");
+            serial::write_num(user::faults() as i64);
+            serial::write_str(", scause=");
+            serial::write_num(user::last_fault_cause() as i64);
+            serial::write_str(", stval=");
+            serial::write_num(user::last_fault_stval() as i64);
+            serial::write_str("\n");
+            c.check(
+                "the guest's store to 0x80200000 trapped (store page fault, stval=0x80200000)",
+                code == -2
+                    && wrote == 0
+                    && user::faults() == 1
+                    && user::last_fault_cause() == 15
+                    && user::last_fault_stval() == 0x8020_0000,
+            );
+            c.check(
+                "the kernel's own code at 0x80200000 is unchanged",
+                code_before == code_after && code_before != 0,
+            );
+            c.check(
+                "the kernel is alive on its own page table after the trap",
+                mmu::mode() == 8 && user::last_exit() == -2,
+            );
+        }
+        Err(e) => {
+            serial::write_str("  hostile guest could not start: ");
+            serial::write_str(e);
+            serial::write_str("\n");
+            c.check("the hostile guest ran and trapped", false);
+        }
+    }
+
     c.failed
 }
 
@@ -768,11 +813,20 @@ pub extern "C" fn kernel_main(hartid: usize, _dtb: usize) -> ! {
     serial::write_str("the image is the program; the program is the image\n");
     serial::write_str("hart ");
     serial::write_num(hartid as i64);
-    serial::write_str(", riscv64, no mmu, no allocator, no crates\n");
+    serial::write_str(", riscv64, Sv39 mmu, no allocator, no crates\n");
 
     let k = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL) };
     // fixed seed on purpose: the same boot must produce the same image
     k.img.set_secret(0x5eed_1234_abcd_9876 ^ (hartid as u64));
+
+    // Build the Sv39 tables and turn the MMU on before touching devices: the
+    // kernel is identity-mapped, so every physical address used below stays
+    // valid as a virtual address. The host build compiles no `mmu` module at
+    // all - there is no MMU on a Linux process.
+    mmu::init();
+    serial::write_str("mmu: Sv39 on, satp mode = ");
+    serial::write_num(mmu::mode() as i64);
+    serial::write_str(" (kernel identity-mapped)\n");
 
     k.set_blk(virtio::Blk::init());
     if k.blk.ok {

@@ -1,21 +1,25 @@
 // eikon: a guest program. A static RISC-V ELF that speaks the Linux syscall ABI
-// by number, loaded at a physical address and run in U-mode.
+// by number, loaded into the guest window and run in U-mode under its own Sv39
+// address space.
 //
-// The kernel stays the centre of the machine: the guest gets exactly the calls
-// this file agrees to serve, its run is recorded as a value in the generation
-// chain, and it cannot touch anything the kernel has not laid out for it. There
-// is no MMU yet, so "cannot" means "the loader did not put anything there",
-// not "the hardware forbids it" - that distinction is stated in the README, not
-// glossed over.
+// Isolation is hardware now: the guest address space has the kernel identity
+// map supervisor-only (U=0), and inside the 16 MiB guest window only the pages
+// the loader mapped for the ELF segments and the stack exist, with U=1. A
+// store or load outside them traps (scause 13/15), the kernel prints the fault
+// and resumes; the guest's run ends with exit code -2. The loader is no longer
+// the boundary - the MMU is.
 //
 // What makes the syscall path work at all: an `ecall` from U-mode traps to
 // S-mode as scause 8 (verified against OpenSBI in QEMU). An `ecall` from S-mode
 // would go to machine mode instead, which is why the guest has to be in U.
 
 use crate::image::Kernel;
+use crate::mmu;
 
-pub const USER_BASE: usize = 0x8400_0000;
-pub const USER_STACK_TOP: usize = 0x8500_0000;
+pub use crate::mmu::{GUEST_BASE as USER_BASE, GUEST_TOP as USER_STACK_TOP};
+
+const PAGE: usize = mmu::PAGE_SIZE;
+const MAX_GUEST_PAGES: usize = 128;
 
 /// Where the trampoline must return after the guest ends, and on which stack.
 /// Filled in by the asm block in `run`, read by the trap handler.
@@ -31,6 +35,36 @@ static mut RUNNING: bool = false;
 static mut EXIT_CODE: i64 = -1;
 static mut WROTE: usize = 0;
 static mut SYSCALLS: u64 = 0;
+static mut FAULTS: u64 = 0;
+static mut LAST_CAUSE: u64 = 0;
+static mut LAST_STVAL: u64 = 0;
+
+struct PageList {
+    pages: [mmu::GuestPage; MAX_GUEST_PAGES],
+    n: usize,
+}
+
+impl PageList {
+    fn new() -> Self {
+        PageList {
+            pages: [mmu::GuestPage { va: 0, perms: 0 }; MAX_GUEST_PAGES],
+            n: 0,
+        }
+    }
+
+    fn add(&mut self, va: usize, perms: u64) -> Result<(), &'static str> {
+        if self.n >= MAX_GUEST_PAGES {
+            return Err("ENOMEM: too many guest pages");
+        }
+        self.pages[self.n] = mmu::GuestPage { va, perms };
+        self.n += 1;
+        Ok(())
+    }
+
+    fn slice(&self) -> &[mmu::GuestPage] {
+        &self.pages[..self.n]
+    }
+}
 
 pub struct Loaded {
     pub entry: u64,
@@ -58,7 +92,14 @@ fn rd64(b: &[u8], off: usize) -> u64 {
 
 /// Copy PT_LOAD segments to their physical addresses. No relocations, no
 /// interpreter, no dynamic linker: a static ELF pinned where it will run.
+/// The guest window is identity-mapped, so p_vaddr is both the guest virtual
+/// address and the physical address of its backing page.
 pub fn load(elf: &[u8]) -> Result<Loaded, &'static str> {
+    let mut pages = PageList::new();
+    load_into(elf, &mut pages)
+}
+
+fn load_into(elf: &[u8], pages: &mut PageList) -> Result<Loaded, &'static str> {
     if elf.len() < 64 {
         return Err("ENOEXEC: shorter than an ELF header");
     }
@@ -103,8 +144,29 @@ pub fn load(elf: &[u8]) -> Result<Loaded, &'static str> {
             if vaddr < USER_BASE || vaddr + memsz > USER_STACK_TOP {
                 return Err("ENOEXEC: segment outside the guest window");
             }
+            let p_flags = rd32(elf, ph + 4);
+            let mut perms = 0u64;
+            if p_flags & 4 != 0 {
+                perms |= mmu::PTE_R;
+            }
+            if p_flags & 2 != 0 {
+                perms |= mmu::PTE_R | mmu::PTE_W;
+            }
+            if p_flags & 1 != 0 {
+                perms |= mmu::PTE_X;
+            }
+            if perms == 0 {
+                perms = mmu::PTE_R;
+            }
+            let first = vaddr & !(PAGE - 1);
+            let last = (vaddr + memsz + PAGE - 1) & !(PAGE - 1);
+            let mut va = first;
+            while va < last {
+                pages.add(va, perms)?;
+                va += PAGE;
+            }
+            let dst = mmu::phys_to_virt(mmu::virt_to_phys(vaddr)) as *mut u8;
             unsafe {
-                let dst = vaddr as *mut u8;
                 core::ptr::copy_nonoverlapping(elf.as_ptr().add(off), dst, filesz);
                 core::ptr::write_bytes(dst.add(filesz), 0, memsz - filesz);
             }
@@ -152,9 +214,18 @@ pub fn enter_guest() -> u64 {
         ENTERING = false;
     }
     let base = usp - 256;
-    unsafe { core::ptr::write_bytes(base as *mut u8, 0, 256) };
+    // S-mode must be allowed to touch U pages (the frame lives on the guest
+    // stack, and the trampoline reads it back from S-mode). SUM stays set for
+    // the whole guest residency so a trap back into the kernel can read the
+    // frame; the kernel frame saved before the guest had SUM=0, so returning
+    // to the kernel clears it again.
+    const SSTATUS_SUM: u64 = 1 << 18;
+    unsafe {
+        core::arch::asm!("csrs sstatus, {}", in(reg) SSTATUS_SUM, options(nostack));
+        core::ptr::write_bytes(base as *mut u8, 0, 256);
+    }
     frame_set(base, 240, entry); // sepc: the guest's first instruction
-    frame_set(base, 248, 0); // SPP=0 -> U-mode, SPIE=0: no interrupts in the guest
+    frame_set(base, 248, SSTATUS_SUM); // SPP=0 -> U-mode, SPIE=0: no interrupts in the guest
     base
 }
 
@@ -177,6 +248,11 @@ pub fn save_kernel_frame(sp: u64) {
 fn write_out(buf: usize, len: usize) -> isize {
     if buf == 0 || len == 0 || len > 1 << 20 {
         return -14; // EFAULT, honestly: we do not trust the pointer
+    }
+    // The kernel must not read wherever the guest points: only mapped pages
+    // with U=1 inside the guest window are legitimate.
+    if !mmu::user_range_ok(buf, len) {
+        return -14;
     }
     let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
     match core::str::from_utf8(bytes) {
@@ -231,15 +307,20 @@ pub fn syscall(sp: u64) -> u64 {
 
 /// Anything the guest does that we did not agree to serve ends its run.
 pub fn fault(sp: u64, cause: u64) -> u64 {
-    crate::serial::write_str("\\nguest faulted: scause=");
+    let stval: u64;
+    unsafe { core::arch::asm!("csrr {}, stval", out(reg) stval, options(nomem, nostack)) };
+    unsafe {
+        FAULTS += 1;
+        LAST_CAUSE = cause;
+        LAST_STVAL = stval;
+    }
+    crate::serial::write_str("\nguest faulted: scause=");
     crate::serial::write_num(cause as i64);
     crate::serial::write_str(", sepc=");
     crate::serial::write_num(frame_get(sp, 240) as i64);
     crate::serial::write_str(", stval=");
-    let stval: u64;
-    unsafe { core::arch::asm!("csrr {}, stval", out(reg) stval, options(nomem, nostack)) };
     crate::serial::write_num(stval as i64);
-    crate::serial::write_str("\\n");
+    crate::serial::write_str("\n");
     back_to_kernel(-2)
 }
 
@@ -259,13 +340,32 @@ pub fn syscalls() -> u64 {
     unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SYSCALLS)) }
 }
 
-/// Load the ELF and drop to U-mode. Returns (exit code, bytes written).
+pub fn faults() -> u64 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(FAULTS)) }
+}
+
+pub fn last_fault_cause() -> u64 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(LAST_CAUSE)) }
+}
+
+pub fn last_fault_stval() -> u64 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(LAST_STVAL)) }
+}
+
+/// Load the ELF, build its own page table, drop to U-mode and return its exit
+/// code and bytes written. satp is restored to the kernel space afterwards.
 pub fn run(k: &Kernel, elf: &[u8]) -> Result<(i64, usize), &'static str> {
-    let l = load(elf)?;
+    let mut pages = PageList::new();
+    let l = load_into(elf, &mut pages)?;
+    pages.add(USER_STACK_TOP - PAGE, mmu::PTE_R | mmu::PTE_W)?;
+    let root = mmu::build_guest(pages.slice())?;
     unsafe {
         RUNNING = true;
         WROTE = 0;
         SYSCALLS = 0;
+        FAULTS = 0;
+        LAST_CAUSE = 0;
+        LAST_STVAL = 0;
     }
     unsafe {
         USR_ENTRY = l.entry;
@@ -276,11 +376,17 @@ pub fn run(k: &Kernel, elf: &[u8]) -> Result<(i64, usize), &'static str> {
         // from saving a kernel one, and half of it would be a lie.
         crate::trap::disable_timer_irq();
         crate::trap::arm_timer(u64::MAX / 2);
+        // Guest address space: kernel identity map S-only, guest pages U=1.
+        mmu::switch_to_guest(root);
         // a deliberate trap: the trampoline saves the kernel context exactly as
         // it would on any other trap, so coming back is symmetric and no
         // register has to be hand-assembled
         core::arch::asm!("unimp", options(nostack));
     }
+    // We are back in S-mode, possibly still on the guest page table (the fault
+    // path returns here with whatever satp the guest had). Restore the kernel
+    // space before touching anything else.
+    mmu::switch_to_kernel();
     let _ = k;
     let code = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(EXIT_CODE)) };
     Ok((code, wrote()))

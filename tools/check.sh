@@ -16,4 +16,11 @@ if ! grep -q "=== PASS (failures: 0) ===" "$LOG"; then
     tail -30 "$LOG" >&2
     exit 1
 fi
-echo "OK: booted, self-test passed"
+# The isolation proof is part of the gate, not an optional log line: a hostile
+# guest must store outside its window, trap (store page fault), and leave the
+# kernel alive on its own Sv39 page table.
+if ! grep -q "PASS the guest's store to 0x80200000 trapped" "$LOG"; then
+    echo "FAILED: isolation proof section missing or failed" >&2
+    exit 1
+fi
+echo "OK: booted, self-test passed (including guest isolation)"

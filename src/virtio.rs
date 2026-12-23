@@ -147,7 +147,11 @@ impl Blk {
             wr(base, R_QUEUE_NUM, QSIZE as u32);
 
             let q = qmem();
-            let base_ptr = q.bytes.as_mut_ptr() as usize;
+            // Virtio reads descriptors and rings by *physical* address, not by
+            // the kernel's virtual address. The direct map is the identity
+            // today, but convert explicitly: DMA addresses are a distinct
+            // contract from CPU pointers.
+            let base_ptr = crate::mmu::virt_to_phys(q.bytes.as_mut_ptr() as usize);
 
             if version == 2 {
                 wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK);
@@ -181,6 +185,7 @@ impl Blk {
     }
 
     fn set_desc(&self, i: usize, addr: usize, len: u32, flags: u16, next: u16) {
+        // `addr` must already be a physical (DMA) address.
         let q = qmem();
         let d = &mut q.bytes[DESC_OFF + i * 16..DESC_OFF + i * 16 + 16];
         d[0..8].copy_from_slice(&(addr as u64).to_le_bytes());
@@ -195,7 +200,7 @@ impl Blk {
             return Err("ENODEV: no block device");
         }
         let q = qmem();
-        let base_ptr = q.bytes.as_mut_ptr() as usize;
+        let base_ptr = crate::mmu::virt_to_phys(q.bytes.as_mut_ptr() as usize);
 
         // header: type, reserved, sector
         let h = &mut q.bytes[HDR_OFF..HDR_OFF + 16];
