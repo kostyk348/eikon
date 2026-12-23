@@ -25,6 +25,7 @@ mod trap;
 mod user;
 mod virtio;
 mod image;
+mod linux;
 mod print;
 mod read;
 mod serial;
@@ -842,6 +843,78 @@ fn checks(k: &Kernel) -> u32 {
     }
     let _ = eval_str(k, "(policy 'keep)");
     serial::write_str("  reuse: a second hello in the same window range after release\n");
+
+    serial::write_str("\n[13] Linux ABI: argv/envp/auxv and a musl-static T1 guest in U-mode\n");
+    let linux_elf: &[u8] = include_bytes!("../assets/linux_hello.elf");
+    match user::load(linux_elf) {
+        Ok(l) => {
+            serial::write_str("  elf: ");
+            serial::write_num(l.segments as i64);
+            serial::write_str(" segments, ");
+            serial::write_num(l.bytes as i64);
+            serial::write_str(" bytes, entry ");
+            serial::write_num(l.entry as i64);
+            serial::write_str(", ends ");
+            serial::write_num(l.end as i64);
+            serial::write_str("\n");
+            c.check(
+                "the musl-static ELF parses: RISC-V, ET_EXEC, inside the 16 MiB window",
+                l.segments >= 2
+                    && l.entry >= mmu::GUEST_BASE as u64
+                    && l.entry < mmu::GUEST_TOP as u64
+                    && l.end <= mmu::GUEST_TOP,
+            );
+        }
+        Err(e) => {
+            serial::write_str("  elf rejected: ");
+            serial::write_str(e);
+            serial::write_str("\n");
+            c.check("the musl-static ELF parses", false);
+        }
+    }
+    serial::write_str("eikon: linux-abi stdout begin\n");
+    let linux_run = user::run_with(k, linux_elf, &["linux-hello"], &["EIKON_ABI=1"]);
+    serial::write_str("eikon: linux-abi stdout end\n");
+    match linux_run {
+        Ok((code, wrote)) => {
+            let st = user::last_linux();
+            serial::write_str("  T1 guest: exit=");
+            serial::write_num(code);
+            serial::write_str(", wrote=");
+            serial::write_num(wrote as i64);
+            serial::write_str(", syscalls=");
+            serial::write_num(user::syscalls() as i64);
+            serial::write_str(", faults=");
+            serial::write_num(user::faults() as i64);
+            serial::write_str(", auxv_entries=");
+            serial::write_num(st.aux_entries as i64);
+            serial::write_str(", unknown=");
+            serial::write_num(st.unknown as i64);
+            serial::write_str("\n");
+            c.check(
+                "T1 musl-static guest ran in U-mode and exited with code 42",
+                code == 42 && wrote > 200 && user::faults() == 0,
+            );
+            c.check(
+                "T1 auxv is complete with a real AT_RANDOM (16 bytes, nonzero, not constant)",
+                st.aux_ok && st.aux_entries >= 18 && st.random_ok,
+            );
+            c.check(
+                "T1 entry stack is 16-byte aligned and carries argc=1, envp=1",
+                st.sp_aligned && st.argc == 1 && st.envc == 1,
+            );
+            c.check(
+                "T1 syscalls were all served; only the deliberate nr 999 probe returned -ENOSYS",
+                st.unknown == 1 && st.last_unknown == 999 && user::syscalls() > 30,
+            );
+        }
+        Err(e) => {
+            serial::write_str("  T1 guest could not start: ");
+            serial::write_str(e);
+            serial::write_str("\n");
+            c.check("T1 musl-static guest ran", false);
+        }
+    }
 
     c.failed
 }

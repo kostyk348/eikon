@@ -261,7 +261,7 @@ impl Sched {
             core::ptr::write_volatile(base[i].0.as_mut_ptr() as *mut u64, CANARY);
         }
         let prep = crate::user::prepare(elf, guest_stack_top)?;
-        let user_sp = guest_stack_top - 16;
+        let user_sp = prep.user_sp;
         let frame = crate::user::new_guest_frame(stack_top(i), prep.entry, user_sp);
         let mut nm = [0u8; 16];
         nm[..bytes.len()].copy_from_slice(bytes);

@@ -39,7 +39,7 @@ pub const PTE_D: u64 = 1 << 7;
 
 const KERNEL_LEAF: u64 = PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
 
-const POOL_PAGES: usize = 32;
+pub const POOL_PAGES: usize = 64;
 const KERNEL_PAGES: usize = 3; // root + L1 for RAM + L1 for MMIO
 
 #[repr(C, align(4096))]
@@ -353,6 +353,63 @@ pub fn free_guest(root_idx: usize) -> usize {
     }
 }
 
+
+/// Add one 4 KiB mapping to an existing guest address space, allocating an L0
+/// table when this 2 MiB region has none yet. Used when brk/mmap hand a page
+/// to a running guest: the page tables are static, but the mapping is not.
+pub fn map_guest_page(root_idx: usize, va: usize, perms: u64) -> Result<(), &'static str> {
+    unsafe {
+        if root_idx >= POOL_PAGES || root_idx == KERNEL_ROOT {
+            return Err("EINVAL: not a guest root");
+        }
+        if va < GUEST_BASE || va >= GUEST_TOP || va & (PAGE_SIZE - 1) != 0 {
+            return Err("EFAULT: guest page outside its window");
+        }
+        if POOL_USED_BITS & (1u64 << root_idx) == 0 {
+            return Err("EINVAL: guest root is free");
+        }
+        let root = table_at(root_idx);
+        let ri = (va >> 30) & 511;
+        let e2 = (*root).0[ri];
+        if e2 & PTE_V == 0 || e2 & (PTE_R | PTE_W | PTE_X) != 0 {
+            return Err("EFAULT: guest has no l1 for this va");
+        }
+        let l1 = phys_to_virt(pte_addr(e2)) as *mut Table;
+        let li = (va >> 21) & 511;
+        let e1 = (*l1).0[li];
+        let l0: *mut Table = if e1 & PTE_V == 0 {
+            match alloc_table() {
+                Some(t) => {
+                    (*l1).0[li] = nonleaf(t);
+                    table_at(t)
+                }
+                None => return Err("ENOMEM: guest l0"),
+            }
+        } else if e1 & (PTE_R | PTE_W | PTE_X) != 0 {
+            return Err("EFAULT: huge leaf inside guest window");
+        } else {
+            phys_to_virt(pte_addr(e1)) as *mut Table
+        };
+        let mut perms = perms & (PTE_R | PTE_W | PTE_X);
+        if perms & PTE_W != 0 {
+            perms |= PTE_R;
+        }
+        if perms & (PTE_R | PTE_X) == 0 {
+            perms |= PTE_R;
+        }
+        let flags = PTE_U | PTE_A | PTE_D | perms;
+        let idx = (va >> 12) & 511;
+        let old = (*l0).0[idx];
+        if old & PTE_V != 0 {
+            (*l0).0[idx] = old | flags;
+        } else {
+            (*l0).0[idx] = leaf(virt_to_phys(va), flags);
+        }
+        asm!("sfence.vma zero, zero", options(nostack));
+        Ok(())
+    }
+}
+
 fn walk(root_pa: usize, va: usize) -> Option<u64> {
     let root = phys_to_virt(root_pa) as *const Table;
     let e2 = unsafe { (*root).0[(va >> 30) & 511] };
@@ -401,6 +458,39 @@ pub fn user_range_ok(va: usize, len: usize) -> bool {
                     return false;
                 }
                 if pte & (PTE_R | PTE_X) == 0 {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        a += PAGE_SIZE;
+    }
+    true
+}
+
+/// Same check for a buffer the kernel will write into: every page must be
+/// present, U=1 and writable. A syscall like uname(2) must not be a lever for
+/// the guest to overwrite a read-only page or the kernel's own memory.
+pub fn user_range_writable(va: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = match va.checked_add(len) {
+        Some(e) => e,
+        None => return false,
+    };
+    if va < GUEST_BASE || end > GUEST_TOP {
+        return false;
+    }
+    let root_pa = ((read_satp() & ((1u64 << 44) - 1)) << 12) as usize;
+    let mut a = va & !(PAGE_SIZE - 1);
+    while a < end {
+        match walk(root_pa, a) {
+            Some(pte) => {
+                if pte & (PTE_V | PTE_U) != (PTE_V | PTE_U) {
+                    return false;
+                }
+                if pte & (PTE_W | PTE_R) != (PTE_W | PTE_R) {
                     return false;
                 }
             }

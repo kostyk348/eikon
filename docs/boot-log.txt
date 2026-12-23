@@ -1,5 +1,4 @@
-   Compiling eikon v0.1.0 (/home/lain/.hermes/profiles/libraressa/workspace/repos/eikon)
-    Finished `release` profile [optimized] target(s) in 1.73s
+    Finished `release` profile [optimized] target(s) in 0.00s
 === boot self-test ===
 
 [1] the image is text, and text is the image
@@ -38,16 +37,16 @@
   PASS a forged handle is refused
 
 [6] speed: tree-walk against bytecode, same forms
-  control: one (fib 12) without rewind: 1633 us (correct)
+  control: one (fib 12) without rewind: 1637 us (correct)
   PASS tree-walk (fib 12) = 144
   PASS bytecode (fib 12) = 144
   (fib 12) x50 = 23k calls
-    tree-walk : 77 ms, 300929 calls/s
-    bytecode  : 34 ms, 683078 calls/s
+    tree-walk : 78 ms, 294367 calls/s
+    bytecode  : 35 ms, 653003 calls/s
   (+ 1 2) x20000
-    tree-walk : 2139609 forms/s
-    bytecode  : 2406507 forms/s
-  ratio: 112% of the tree-walk time
+    tree-walk : 2064580 forms/s
+    bytecode  : 2219657 forms/s
+  ratio: 107% of the tree-walk time
   PASS bytecode is faster on call-heavy code
   PASS bytecode stays within 20% on a one-form workload
 
@@ -65,24 +64,24 @@
   PASS the tight task was preempted more than once
   PASS a task that can no longer make its deadline yields to one that can
   PASS one broken promise, counted and named
-  edge: promised 4 ms, took 1 ms in 1 slices -> kept
-  tight: promised 12 ms, took 23 ms in 17 slices -> MISSED
+  edge: promised 4 ms, took 1 ms in 2 slices -> kept
+  tight: promised 12 ms, took 22 ms in 17 slices -> MISSED
   loose: promised 300 ms, took 4 ms in 4 slices -> kept
   order started: edge -> tight -> loose
   order finished: edge -> loose -> tight
-  timer ticks: 26, context switches: 22, decisions by deadline: 3
+  timer ticks: 27, context switches: 23, decisions by deadline: 3
   PASS cancel: a task that missed is stopped, not just counted
   PASS cancel: it was dropped close to its deadline, not after finishing
   PASS cancel: the outcome was published as a generation
   PASS retry: the task ran twice - the second time with a bigger budget
   PASS retry: the second budget was enough, so the promise was kept
   PASS retry: the report says so, and it is readable as a form
-  last report (the root, printed): (report (t 0 retried 8 4 3))
+  last report (the root, printed): (report (t 0 retried 8 4 4))
 
 
 [9] what the machine is made of
   generations 6 (root 7, parent index 4), capabilities 1
-  cons cells 32910, symbols 34, closures 11, code blocks 16, constants 53
+  cons cells 32958, symbols 34, closures 11, code blocks 16, constants 53
 
 [10] a guest: a static Linux-ABI ELF in U-mode
   elf: 2 segments, 123 bytes, entry 2214592512
@@ -129,15 +128,48 @@ guest faulted: task 2, scause=15, sepc=2227175430, stval=2149580800
   hello (U-mode): promised 50 ms, 0 slices, exit 7 -> kept
   bad (U-mode): promised 100 ms, 0 slices, exit -2 -> FAULTED
   kern (S-mode): promised 200 ms, 1 slices, exit 0 -> kept
-  timer ticks: 5, from U-mode: 2, context switches: 5, page-table pool: 3/32 used, window pages live: 0, released so far: 13
+  timer ticks: 5, from U-mode: 2, context switches: 5, page-table pool: 3/64 used, window pages live: 0, released so far: 173
 hello from a Linux ELF, served by eikon
 second syscall, same context
   PASS a new guest reuses the released page range and exits normally (no leak)
   reuse: a second hello in the same window range after release
+
+[13] Linux ABI: argv/envp/auxv and a musl-static T1 guest in U-mode
+  elf: 2 segments, 360540 bytes, entry 2214860212, ends 2214957056
+  PASS the musl-static ELF parses: RISC-V, ET_EXEC, inside the 16 MiB window
+eikon: linux-abi stdout begin
+linux-abi T1: rust std + musl static on eikon
+argc=1
+argv0=linux-hello
+env:EIKON_ABI=1
+auxv pagesz=4096 phent=56 phnum=2 entry_ok=true ids=1000/1001 hwcap_ok=true clktck=100 random_ok=true => ok
+getrandom_ok=true hashmap=42
+vec_sum=499500
+uname ret=0 sysname=Linux release=6.1.0-eikon machine=riscv64
+ids uid=1000 euid=1000 gid=1001 egid=1001 pid_ok=true tid_ok=true
+clock_gettime_ok=true
+getcwd_ok=true cwd=/
+readlinkat_ok=true
+ioctl_tcgets=-25
+openat_missing=-2
+devnull_ok=true
+fstat_stdout_ok=true
+faccessat_root_ok=true
+prlimit64_ok=true
+sched_getaffinity_ok=true
+unknown_syscall=-38
+rseq=-38
+exiting=42
+eikon: linux-abi stdout end
+  T1 guest: exit=42, wrote=609, syscalls=62, faults=0, auxv_entries=19, unknown=1
+  PASS T1 musl-static guest ran in U-mode and exited with code 42
+  PASS T1 auxv is complete with a real AT_RANDOM (16 bytes, nonzero, not constant)
+  PASS T1 entry stack is 16-byte aligned and carries argc=1, envp=1
+  PASS T1 syscalls were all served; only the deliberate nr 999 probe returned -ENOSYS
 
 === PASS (failures: 0) ===
 
 root is generation 10
 
 eikon repl. type forms; (quit) leaves.
-> qemu-system-riscv64: terminating on signal 15 from pid 494 (timeout)
+> qemu-system-riscv64: terminating on signal 15 from pid 32122 (timeout)

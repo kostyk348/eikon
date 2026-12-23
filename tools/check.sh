@@ -34,7 +34,12 @@ for proof in \
     "PASS the infinite U-mode loop was stopped at its deadline (cancel)" \
     "PASS the hostile guest trapped (store page fault) without taking the kernel down" \
     "PASS all guest page tables and window pages were released" \
-    "PASS a new guest reuses the released page range and exits normally (no leak)"
+    "PASS a new guest reuses the released page range and exits normally (no leak)" \
+    "PASS the musl-static ELF parses: RISC-V, ET_EXEC, inside the 16 MiB window" \
+    "PASS T1 musl-static guest ran in U-mode and exited with code 42" \
+    "PASS T1 auxv is complete with a real AT_RANDOM (16 bytes, nonzero, not constant)" \
+    "PASS T1 entry stack is 16-byte aligned and carries argc=1, envp=1" \
+    "PASS T1 syscalls were all served; only the deliberate nr 999 probe returned -ENOSYS"
 do
     if ! grep -q "$proof" "$LOG"; then
         echo "FAILED: preemption proof missing: $proof" >&2
@@ -43,4 +48,4 @@ do
         exit 1
     fi
 done
-echo "OK: booted, self-test passed (including guest isolation and U-mode preemption)"
+echo "OK: booted, self-test passed (including isolation, U-mode preemption, and Linux ABI T1)"

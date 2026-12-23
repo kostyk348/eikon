@@ -87,7 +87,7 @@ second syscall, same context
 === PASS (failures: 0) ===
 ```
 
-60 проверок без диска, все зелёные: [`docs/boot-log.txt`](docs/boot-log.txt). Гейт одной командой: `tools/check.sh`
+65 проверок без диска, все зелёные: [`docs/boot-log.txt`](docs/boot-log.txt). Гейт одной командой: `tools/check.sh`
 (собирает, загружает, падает, если самопроверка не прошла; отдельно требует PASS доказательств изоляции
 гостя и вытеснения U-mode).
 
@@ -106,6 +106,7 @@ second syscall, same context
 | **EDF** | выбор по ближайшему дедлайну, а не по очереди; задача, которая уже не успевает, уступает той, что ещё может успеть; U-mode гость — такая же задача в общей таблице `MAX_TASKS=4` |
 | **Срыв как решение** | `(policy 'keep\|'cancel\|'retry)`: опоздавшую можно остановить, дать второй бюджет (×8) или оставить доигрывать; отмена/выход/трап гостя освобождают его таблицы страниц и помечают страницы окна свободными |
 | **Гость** | настоящий статический RISC-V ELF в U-mode: `write(2)`, `exit(2)` и ещё три вызова по номерам Linux; `exit` возвращается в ядро; гость-задача вытесняется таймером и делит CPU с другими гостями и S-mode задачами |
+| **Linux ABI (T1)** | Rust std + musl, статически, встроен в ядро (`assets/linux_hello.elf`, 383 КБ): Linux-вход процесса — `argc/argv/envp` и полный `auxv` (`AT_PHDR/PHENT/PHNUM/PAGESZ/BASE/FLAGS/ENTRY/UID/EUID/GID/EGID/RANDOM/HWCAP/CLKTCK/PLATFORM/EXECFN`, `AT_SYSINFO_EHDR=0`) на стеке, выровненном на 16; `AT_RANDOM` — 16 ненулевых байт. Обслужены 40+ syscall'ов riscv64 (asm-generic номера), ошибки — отрицательный `-errno` в `a0`. Дифференциальный харнесс `tools/linux_abi.sh`: тот же ELF под `qemu-riscv64` и под eikon — stdout побайтово и exit code 42 совпадают |
 | **Срыв как значение** | после каждого прогона публикуется поколение `(report (t <i> <вердикт> <обещано> <заняло> <срезов>) …)` — срыв видно снаружи, как всё остальное |
 | **Контракты** | `(spawn "имя" deadline-ms fn)` + `(sched-run)`: обещанное против фактического, нарушение считается и называется |
 
@@ -158,7 +159,7 @@ tools/persist.sh          # две загрузки на одном диске: 
 Один и тот же код (значения, читатель, печататель, вычислитель, компилятор, образ) собирается дважды:
 
 ```text
-tools/check.sh   # ядро под RISC-V в QEMU: загрузка + 60 проверок (изоляция и вытеснение гостя)
+tools/check.sh   # ядро под RISC-V в QEMU: загрузка + 65 проверок (изоляция, вытеснение, Linux ABI T1)
 tools/host.sh    # то же ядро как программа Linux: 12 проверок + фаззинг
 tools/host.sh fuzz 20000   # 20k случайных входов в читатель, 20k случайных форм на print->read
 ```
@@ -194,9 +195,14 @@ host/           ядро как программа Linux: те же модули
 user/hello/      сам гость: no_std-бинарь, syscall'ы по номерам Linux (0x8400_0000)
 user/spin/       занятый гость: пишет и крутится в бесконечном цикле (0x8440_0000)
 user/bad/        враждебный гость: пишет в адрес ядра — должен получить трап (0x84c0_0000)
+user/linux/      T1-гость: Rust std + musl static, адрес 0x8400_0000; собирается без riscv64-gcc (clang + rust-lld + musl с -mcmodel=medany)
 assets/hello.elf его ELF, вшитый в ядро через include_bytes!
 assets/spin.elf  ELF busy-гостя для доказательства вытеснения U-mode
 assets/bad.elf   ELF враждебного гостя для проверки изоляции
+assets/linux_hello.elf T1 musl-static ELF (T0/T1-лестница, дифференциальный прогон)
+src/linux.rs     syscall-таблица riscv64 (asm-generic), -errno, brk/mmap/auxv-семантика
+tools/build-linux-guest.sh  сборка T1-гостя (musl 1.2.5 medany + rust std musl)
+tools/linux_abi.sh  qemu-riscv64 vs eikon: stdout побайтово + exit code
 src/main.rs      загрузка, самопроверка, REPL
 ```
 
@@ -211,8 +217,21 @@ src/main.rs      загрузка, самопроверка, REPL
 - **Пределы M2**: `MAX_TASKS=4` — фиксированная таблица; нет ожидания/`wait4`, `sleep`/`wake`;
   FPU-контекст в трамплине не сохраняется (только целочисленные регистры); гость может занять только
   заранее слинкованный им диапазон окна; страницы окна не вытесняются на диск.
-- **Полного ABI**: обслужены `write`, `exit`, `exit_group`, `brk`, `set_tid_address`, `getuid`; нет
-  `mmap`, файлов, `futex`, сигналов, динамического линкера.
+- **Linux ABI — честная ступень T1, не полный Linux**: обслужены `write/writev/read/readv`,
+  `exit/exit_group`, `brk`, `mmap/munmap/mprotect/madvise` (только anonymous, внутри заранее
+  зарезервированных диапазонов окна; `munmap`/`mprotect` принимаются без перестройки PTE),
+  `set_tid_address/set_robust_list`, `getrandom` (timing-PRNG, не CSPRNG), `uname` (release 6.1.0-eikon),
+  `getuid/geteuid/getgid/getegid` (1000/1001), `getpid/gettid/getppid`, `clock_gettime/clock_getres/
+  gettimeofday`, `rt_sigaction/rt_sigprocmask/sigaltstack` (принимаются, доставки сигналов нет),
+  `sched_getaffinity/sched_yield`, `prlimit64`, `getcwd`, `readlinkat`, `openat/close/lseek/fstat/
+  newfstatat/ioctl/faccessat/fcntl` (только `/`, `/dev/null`, `/dev/zero`, `/dev/urandom`,
+  `/proc/self/exe`), `ppoll`, `futex` (single-thread wait/wake-заглушка), `rseq`/`clone`/`clone3`/
+  `execve`/`wait4`/`riscv_hwprobe` → `-ENOSYS`. Нет дерева файлов, `statx`, `getdents64`, `/proc/self/maps`,
+  vDSO, `PT_INTERP`/ld.so, потоков и настоящих сигналов.
+- **T2 (glibc static) не прогнан**: в окружении нет riscv64 glibc sysroot/тулчейна; честно отложен.
+  T1 (musl-static, Rust std) собран через rustup target `riscv64gc-unknown-linux-musl` + clang/lld и
+  musl 1.2.5, пересобранный с `-mcmodel=medany` (штатный `libc.a` собран medlow и не адресует окно
+  eikon на 0x8400_0000).
 - **Политика на задачу**: `policy` — общий переключатель машины, а не атрибут `(spawn …)`; отменённая
   задача теряет свою работу целиком (контрольных точек нет), а повтор — это второй прогон с нуля.
 - **Блокировок между задачами**: общее состояние (куча, образ) защищено только выключением прерываний на

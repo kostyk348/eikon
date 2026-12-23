@@ -12,3 +12,4 @@ echo "assets/spin.elf: $(wc -c < assets/spin.elf) bytes"
 ( cd user/bad && cargo build --release --offline )
 cp user/bad/target/riscv64gc-unknown-none-elf/release/bad assets/bad.elf
 echo "assets/bad.elf: $(wc -c < assets/bad.elf) bytes"
+sh tools/build-linux-guest.sh

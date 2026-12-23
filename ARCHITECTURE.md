@@ -170,13 +170,42 @@ U-mode. В гостевом пространстве identity-map ядра до�
 середину следующей инструкции.
 
 `ecall` из U-mode — это `scause = 8` (проверено на OpenSBI: он делегирует его в S-mode), поэтому гость
-действительно может звать ядро, а ядро — решать, что обслужить: `write`, `exit`, `exit_group`, `brk`,
-`set_tid_address`, `getuid`. Всё остальное — `ENOSYS`. `sepc` после вызова сдвигается на 4 байта, иначе
-гость вернётся на тот же `ecall` и позовёт `write` навсегда.
+действительно может звать ядро. Номера — asm-generic/riscv64, возврат — значение в `a0`, ошибка —
+отрицательный `-errno` (`ENOENT=2`, `ENOTTY=25`, `ENOSYS=38`): именно так musl и Rust std проверяют
+результат. Диспетчер (`src/linux.rs`) обслуживает T1-поверхность: `write/writev/read/readv`,
+`exit/exit_group`, `brk`, `mmap/munmap/mprotect/madvise`, `set_tid_address/set_robust_list`,
+`getrandom`, `uname` (release 6.1.0-eikon), `getuid/euid/gid/egid` (1000/1001),
+`getpid/gettid/getppid`, `clock_gettime/getres/gettimeofday/nanosleep`, `rt_sigaction/procmask/
+sigaltstack`, `sched_getaffinity/sched_yield`, `prlimit64`, `getcwd`, `readlinkat`,
+`openat/close/lseek/fstat/newfstatat/ioctl/faccessat/fcntl` (минимальные пути `/`, `/dev/null`,
+`/dev/zero`, `/dev/urandom`, `/proc/self/exe`), `ppoll`, `futex` (single-thread); `rseq`,
+`riscv_hwprobe`, `clone/clone3/execve/wait4` — честный `-ENOSYS`. Остальное — `-ENOSYS` и счётчик
+unknown (без записи в журнал). `sepc` после вызова сдвигается на 4 байта, иначе гость вернётся на тот
+же `ecall` и позовёт `write` навсегда.
+
+Вход процесса — Linux-процессный: загрузчик кладёт на стек `argc`, `argv[]`, `envp[]`, полный `auxv`
+(`AT_PHDR/PHENT/PHNUM/PAGESZ/BASE/FLAGS/ENTRY/UID/EUID/GID/EGID/RANDOM/HWCAP/CLKTCK/PLATFORM/EXECFN`,
+`AT_SYSINFO_EHDR=0`), строки и 16-байтный `AT_RANDOM` из timing-PRNG; `sp` выровнен на 16. Если
+`PT_LOAD` не покрывает программные заголовки, загрузчик мапит копию ELF-заголовка и указывает
+`AT_PHDR` на неё. `argv/envp` передаются из ядра; регистры при входе — нули (Linux ABI не кладёт
+`argc` в `a0`, он на стеке). `brk` и `mmap` двигают курсоры внутри заранее зарезервированных
+диапазонов окна, страницы мапятся/обнуляются по требованию через `mmu::map_guest_page` (пул таблиц
+страниц статический, но L0 для нового 2 МиБ региона выделяется лениво). Состояние процесса (brk/mmap,
+tid, счётчики) — на корень таблицы страниц гостя, а не глобальное.
+
+Лестница: **T0** — no-libc ELF (hello/bad/spin, секции `[10]`–`[12]`); **T1** — Rust std + musl static
+(`user/linux`, 383 КБ, `assets/linux_hello.elf`, секция `[13]`): `tools/linux_abi.sh` запускает тот же
+ELF под `qemu-riscv64` и под eikon и сравнивает stdout побайтово + exit code. **T2** (glibc static) не
+прогнан: нет riscv64 glibc sysroot/тулчейна. T1 собран без `riscv64-gcc`: rustup target
+`riscv64gc-unknown-linux-musl` + `clang --target=riscv64-linux-gnu` + `rust-lld`; musl 1.2.5
+пересобран с `-mcmodel=medany`, потому что штатный `libc.a` собран medlow (R_RISCV_HI20 — знаковый
+32-битный абсолютный адрес, окно 0x8400_0000 в него не помещается).
 
 Пределы названы прямо: отдельного адресного пространства на процесс нет — окно гостя общее 16 МиБ,
 каждый гость занимает непересекающийся диапазон (VA = PA), у каждого своя Sv39-таблица и свой кадр
-задачи; ABI — подмножество; `mmap`/COW/ленивых страниц нет; FPU-контекст в трамплине не сохраняется;
+задачи; ABI — подмножество T1; файлового mmap/COW/ленивых страниц нет (`munmap`/`mprotect` —
+принимаются, но PTE не перестраивают); `getrandom` — timing-PRNG, не CSPRNG; сигналы принимаются, но
+не доставляются; vDSO нет (`AT_SYSINFO_EHDR=0`); FPU-контекст в трамплине не сохраняется;
 `MAX_TASKS=4` фиксирована; на host-сборке Sv39 не компилируется (там обычная программа Linux).
 
 Гость-задача живёт в той же таблице задач, что и S-mode задача: общий EDF, общие `keep`/`cancel`/`retry`,
