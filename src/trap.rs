@@ -16,9 +16,13 @@
 
 use crate::val::Val;
 
-pub const FRAME: usize = 256;
+pub const FRAME: usize = 288;
 const FRAME_SEPC: usize = 240;
 const FRAME_SSTATUS: usize = 248;
+/// Saved user sp, written only when the trap came from U-mode. The trampoline
+/// needs it on the way back: the frame lives on the kernel stack, the user
+/// stack pointer is data in the frame.
+pub const FRAME_SP: usize = 256;
 
 // bit helpers for sstatus
 const SSTATUS_SPP: u64 = 1 << 8; // previous privilege: supervisor
@@ -34,7 +38,19 @@ core::arch::global_asm!(
 .global trap_entry
 .align 4
 trap_entry:
-    addi sp, sp, -256
+    # sscratch is the kernel trap top while U-mode runs, and 0 while the
+    # kernel runs. Swapping sp with it is the whole transition: from U-mode
+    # sp becomes the task's kernel stack, from S-mode it is a no-op and we
+    # swap back. This is what lets a user trap land on a kernel stack without
+    # trusting (or needing SUM on) the user stack.
+    csrrw sp, sscratch, sp
+    bnez sp, .Ltrap_from_user
+    csrrw sp, sscratch, sp
+    j .Ltrap_save
+.Ltrap_from_user:
+    # sp = kernel trap top, sscratch = user sp (saved below, then cleared)
+.Ltrap_save:
+    addi sp, sp, -288
     sd ra,   0(sp)
     sd gp,   8(sp)
     sd tp,  16(sp)
@@ -65,6 +81,10 @@ trap_entry:
     sd t4, 216(sp)
     sd t5, 224(sp)
     sd t6, 232(sp)
+    # Which privilege did we come from? sscratch is 0 for an S-mode trap and
+    # the user sp for a U-mode trap. Write user sp into its slot and clear it.
+    csrrw t0, sscratch, zero
+    sd t0, 256(sp)
     csrr t0, sepc
     sd   t0, 240(sp)
     csrr t0, sstatus
@@ -74,12 +94,9 @@ trap_entry:
     call trap_handler
     mv sp, a0
 
-    // Restore everything EXCEPT t0/t1, which are needed to write sepc/sstatus
-    // at the very end. Writing sstatus with SIE=1 while still inside the
-    // handler is a bug with teeth: a tick arriving in that window re-enters the
-    // handler, pushes a second frame under the first, and the scheduler saves
-    // that nested sp as the task's own - the task then runs on someone else's
-    // stack. So: SIE stays 0 here, and `sret` restores it from SPIE.
+    # Restore everything EXCEPT t0/t1/t3, which are needed to write
+    # sepc/sstatus and to decide whether this is an S-mode or U-mode return.
+    # SIE stays 0 here, and `sret` restores it from SPIE.
     ld ra,   0(sp)
     ld gp,   8(sp)
     ld tp,  16(sp)
@@ -108,20 +125,30 @@ trap_entry:
     ld t5, 224(sp)
     ld t6, 232(sp)
 
-    // t3 is the scratch for the SIE mask, so t3 is restored at the very end
-    // together with t0/t1: using a context register as scratch after restoring
-    // it silently destroys that register on every return from a trap, and the
-    // interpreter keeps live values in t2/t3 all the time.
     ld t1, 248(sp)          // saved sstatus
     li t3, -3
     and t1, t1, t3          // clear SIE: interrupts come back with sret
     csrw sstatus, t1
-    ld t1, 240(sp)          // saved sepc
-    csrw sepc, t1
-    ld t0,  24(sp)          // t0/t1/t3 restored last, interrupts still off
+    ld t3, 240(sp)          // saved sepc
+    csrw sepc, t3
+
+    andi t3, t1, 0x100      // SPP: 0 = return to U-mode
+    bnez t3, .Lret_super
+
+    # Back to U-mode: the trap landing top becomes sscratch again, and sp is
+    # the saved user sp (loaded last, after the frame has been read).
+    addi t3, sp, 288
+    csrw sscratch, t3
+    ld t0,  24(sp)
     ld t1,  32(sp)
     ld t3, 208(sp)
-    addi sp, sp, 256
+    ld sp, 256(sp)
+    sret
+.Lret_super:
+    ld t0,  24(sp)
+    ld t1,  32(sp)
+    ld t3, 208(sp)
+    addi sp, sp, 288
     sret
 "#
 );
@@ -233,6 +260,14 @@ pub fn enable_timer_irq() {
     set_sstatus(SSTATUS_SIE);
 }
 
+/// Enable the timer interrupt source but leave SIE=0: used just before a
+/// deliberate `sret` to U-mode, whose frame carries SPIE=1. The guest runs
+/// with the timer live, while the kernel still cannot be interrupted until
+/// the trap returns.
+pub fn enable_timer_stie_only() {
+    set_sie(SIE_STIE);
+}
+
 pub fn disable_timer_irq() {
     clear_sie(SIE_STIE);
     clear_sstatus(SSTATUS_SIE);
@@ -264,23 +299,49 @@ pub static mut SWITCH: Option<fn(u64) -> u64> = None;
 pub extern "C" fn trap_handler(sp: u64) -> u64 {
     let cause = read_scause();
 
-    // A guest lives in U-mode: its `ecall` is a syscall we agreed to serve, and
-    // any other exception is its death - not the kernel's.
+    // The deliberate `unimp` that enters the synchronous guest is an S-mode
+    // trap; the handler builds a U-mode frame and returns it.
     if crate::user::entering() {
         crate::user::save_kernel_frame(sp);
         return crate::user::enter_guest();
     }
 
-    if crate::user::running() {
+    // SPP says which privilege we came from: 0 = U-mode, 1 = S-mode.
+    let saved_sstatus = frame_sstatus(sp);
+    let from_user = saved_sstatus & SSTATUS_SPP == 0;
+
+    if from_user {
+        // A synchronous single guest (user::run) keeps the old global slot;
+        // a scheduled guest task carries its state in `sched::Task`.
+        if crate::user::running() {
+            if cause == 8 {
+                return crate::user::syscall(sp);
+            }
+            if cause & (1 << 63) != 0 {
+                crate::user::guest_tick();
+                arm_timer(crate::sched::TICK);
+                return sp;
+            }
+            return crate::user::fault(sp, cause);
+        }
         if cause == 8 {
-            return crate::user::syscall(sp);
+            return crate::user::task_syscall(sp);
         }
         if cause & (1 << 63) != 0 {
+            // timer tick taken while a U-mode task was running: the scheduler
+            // gets the frame on that task's kernel stack and may switch away.
+            let sch = crate::sched::sched();
+            sch.ticks += 1;
+            sch.user_ticks += 1;
             arm_timer(crate::sched::TICK);
-            return sp;
+            return match unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SWITCH)) } {
+                Some(switch) => switch(sp),
+                None => sp,
+            };
         }
-        return crate::user::fault(sp, cause);
+        return crate::user::task_fault(sp, cause);
     }
+
     // interrupt = high bit; supervisor timer = 5; S-mode ecall = 9
     if cause & (1 << 63) != 0 {
         let irq = cause & 0xff;
@@ -295,6 +356,10 @@ pub extern "C" fn trap_handler(sp: u64) -> u64 {
         Some(switch) => switch(sp),
         None => sp,
     }
+}
+
+fn frame_sstatus(sp: u64) -> u64 {
+    unsafe { core::ptr::read_volatile((sp as usize + FRAME_SSTATUS) as *const u64) }
 }
 
 /// Irq-safe bump allocation: the arena is shared between tasks, so the read of

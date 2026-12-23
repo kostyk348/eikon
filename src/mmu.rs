@@ -39,7 +39,7 @@ pub const PTE_D: u64 = 1 << 7;
 
 const KERNEL_LEAF: u64 = PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
 
-const POOL_PAGES: usize = 16;
+const POOL_PAGES: usize = 32;
 const KERNEL_PAGES: usize = 3; // root + L1 for RAM + L1 for MMIO
 
 #[repr(C, align(4096))]
@@ -60,7 +60,9 @@ impl core::ops::IndexMut<usize> for Table {
 }
 
 static mut POOL: [Table; POOL_PAGES] = [Table([0; 512]); POOL_PAGES];
-static mut POOL_USED: usize = 0;
+/// One bit per pool table: 1 = in use. A guest gets a root plus its L1/L0
+/// tables and gives all of them back when it exits or is cancelled.
+static mut POOL_USED_BITS: u64 = 0;
 static mut KERNEL_ROOT: usize = 0;
 
 pub fn virt_to_phys(va: usize) -> usize {
@@ -76,14 +78,40 @@ unsafe fn table_at(idx: usize) -> *mut Table {
 }
 
 unsafe fn alloc_table() -> Option<usize> {
-    if POOL_USED >= POOL_PAGES {
-        return None;
+    let mut idx = 0usize;
+    while idx < POOL_PAGES {
+        let bit = 1u64 << idx;
+        if POOL_USED_BITS & bit == 0 {
+            POOL_USED_BITS |= bit;
+            let t = table_at(idx);
+            core::ptr::write_bytes(t as *mut u8, 0, PAGE_SIZE);
+            return Some(idx);
+        }
+        idx += 1;
     }
-    let idx = POOL_USED;
-    POOL_USED += 1;
-    let t = table_at(idx);
-    core::ptr::write_bytes(t as *mut u8, 0, PAGE_SIZE);
-    Some(idx)
+    None
+}
+
+/// Number of page-table pages currently allocated from the static pool.
+pub fn pool_used() -> usize {
+    let bits = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(POOL_USED_BITS)) };
+    let mut n = 0usize;
+    let mut i = 0;
+    while i < POOL_PAGES {
+        if bits & (1u64 << i) != 0 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+pub fn pool_capacity() -> usize {
+    POOL_PAGES
+}
+
+pub fn kernel_pages() -> usize {
+    KERNEL_PAGES
 }
 
 fn pte_ppn(pa: usize) -> u64 {
@@ -124,7 +152,6 @@ pub fn init() {
         (*table_at(l1_mmio)).0[mmio_idx] = leaf(MMIO_BASE, KERNEL_LEAF);
 
         KERNEL_ROOT = root;
-        POOL_USED = KERNEL_PAGES;
     }
     enable_kernel();
 }
@@ -182,12 +209,26 @@ pub struct GuestPage {
 /// Returns the pool index to pass to `switch_to_guest`.
 pub fn build_guest(pages: &[GuestPage]) -> Result<usize, &'static str> {
     unsafe {
-        POOL_USED = KERNEL_PAGES;
-        let root = alloc_table().ok_or("ENOMEM: guest root")?;
-        let l1_ram = alloc_table().ok_or("ENOMEM: guest ram l1")?;
-        let l1_mmio = alloc_table().ok_or("ENOMEM: guest mmio l1")?;
-
+        let root = match alloc_table() {
+            Some(r) => r,
+            None => return Err("ENOMEM: guest root"),
+        };
+        let l1_ram = match alloc_table() {
+            Some(r) => r,
+            None => {
+                free_guest(root);
+                return Err("ENOMEM: guest ram l1");
+            }
+        };
         (*table_at(root)).0[2] = nonleaf(l1_ram);
+
+        let l1_mmio = match alloc_table() {
+            Some(r) => r,
+            None => {
+                free_guest(root);
+                return Err("ENOMEM: guest mmio l1");
+            }
+        };
         (*table_at(root)).0[0] = nonleaf(l1_mmio);
 
         let win_first = (GUEST_BASE - RAM_BASE) >> 21;
@@ -205,12 +246,19 @@ pub fn build_guest(pages: &[GuestPage]) -> Result<usize, &'static str> {
 
         for p in pages {
             if p.va < GUEST_BASE || p.va >= GUEST_TOP || p.va & (PAGE_SIZE - 1) != 0 {
+                free_guest(root);
                 return Err("EFAULT: guest page outside its window");
             }
             let li = (p.va - RAM_BASE) >> 21;
             let entry = (*table_at(l1_ram)).0[li];
             let l0: *mut Table = if entry == 0 {
-                let t = alloc_table().ok_or("ENOMEM: guest l0")?;
+                let t = match alloc_table() {
+                    Some(t) => t,
+                    None => {
+                        free_guest(root);
+                        return Err("ENOMEM: guest l0");
+                    }
+                };
                 (*table_at(l1_ram)).0[li] = nonleaf(t);
                 table_at(t)
             } else {
@@ -234,6 +282,74 @@ pub fn build_guest(pages: &[GuestPage]) -> Result<usize, &'static str> {
             }
         }
         Ok(root)
+    }
+}
+
+/// Map a page-table virtual address back to its pool slot (identity map).
+unsafe fn pool_index_of(addr: usize) -> Option<usize> {
+    let base = core::ptr::addr_of!(POOL) as usize;
+    if addr < base || addr >= base + POOL_PAGES * PAGE_SIZE {
+        return None;
+    }
+    let idx = (addr - base) / PAGE_SIZE;
+    if idx < POOL_PAGES {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// Return every page-table page of a guest address space to the static pool.
+/// Walks the tree the builder made: root -> L1 (RAM, MMIO) -> L0. The kernel
+/// tree itself is never freed. Returns the number of pages released (0 if the
+/// root was not a live guest root).
+pub fn free_guest(root_idx: usize) -> usize {
+    unsafe {
+        if root_idx >= POOL_PAGES || root_idx == KERNEL_ROOT {
+            return 0;
+        }
+        let root_bit = 1u64 << root_idx;
+        if POOL_USED_BITS & root_bit == 0 {
+            return 0;
+        }
+        let mut bits = POOL_USED_BITS;
+        let mut freed = 0usize;
+        let root = table_at(root_idx);
+        let mut i = 0usize;
+        while i < 512 {
+            let e = (*root).0[i];
+            if e & PTE_V != 0 && (e & (PTE_R | PTE_W | PTE_X)) == 0 {
+                let l1_addr = phys_to_virt(pte_addr(e));
+                if let Some(l1_idx) = pool_index_of(l1_addr) {
+                    if l1_idx != KERNEL_ROOT && bits & (1u64 << l1_idx) != 0 {
+                        let l1 = l1_addr as *mut Table;
+                        let mut j = 0usize;
+                        while j < 512 {
+                            let e1 = (*l1).0[j];
+                            if e1 & PTE_V != 0 && (e1 & (PTE_R | PTE_W | PTE_X)) == 0 {
+                                let l0_addr = phys_to_virt(pte_addr(e1));
+                                if let Some(l0_idx) = pool_index_of(l0_addr) {
+                                    if l0_idx != KERNEL_ROOT && bits & (1u64 << l0_idx) != 0 {
+                                        core::ptr::write_bytes(l0_addr as *mut u8, 0, PAGE_SIZE);
+                                        bits &= !(1u64 << l0_idx);
+                                        freed += 1;
+                                    }
+                                }
+                            }
+                            j += 1;
+                        }
+                        core::ptr::write_bytes(l1_addr as *mut u8, 0, PAGE_SIZE);
+                        bits &= !(1u64 << l1_idx);
+                        freed += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        core::ptr::write_bytes(root as *mut u8, 0, PAGE_SIZE);
+        bits &= !root_bit;
+        POOL_USED_BITS = bits;
+        freed + 1
     }
 }
 

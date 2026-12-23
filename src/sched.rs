@@ -35,12 +35,26 @@ pub const POLICY_RETRY: u8 = 2;
 /// The policy is deliberately kept - it is a decision about the machine, not
 /// about one run.
 pub fn reset() {
+    // Any guest that was still alive from the previous batch gives back its
+    // page tables and window pages here, not in a hope.
     let s = sched();
+    let mut i = 0;
+    while i < s.n {
+        if s.tasks[i].is_guest && s.tasks[i].guest_root != 0 {
+            crate::mmu::switch_to_kernel();
+            let root = s.tasks[i].guest_root;
+            s.tasks[i].guest_root = 0;
+            crate::user::release_guest(root);
+        }
+        i += 1;
+    }
     s.tasks = [Task::empty(); MAX_TASKS];
     s.n = 0;
     s.cur = -1;
     s.idle_sp = 0;
     s.ticks = 0;
+    s.user_ticks = 0;
+    s.switches = 0;
     s.preemptions = 0;
     s.misses = 0;
     s.failed = false;
@@ -82,6 +96,20 @@ pub struct Task {
     pub cancelled: bool,
     pub retried: bool,
     pub runs: u64,
+    /// A guest task: U-mode, own Sv39 page table and user stack. Its context
+    /// (all 30 GPRs + sepc + sstatus + user sp) sits in a 288-byte frame on
+    /// its kernel stack; `sp` points at it. `guest_root` is the page-table
+    /// pool index to free on exit/cancel.
+    pub is_guest: bool,
+    pub guest_root: usize,
+    pub guest_entry: u64,
+    pub guest_user_sp: u64,
+    pub exit_code: i64,
+    pub wrote: usize,
+    pub syscalls: u64,
+    pub faults: u64,
+    pub last_cause: u64,
+    pub last_stval: u64,
 }
 
 impl Task {
@@ -102,6 +130,16 @@ impl Task {
             cancelled: false,
             retried: false,
             runs: 0,
+            is_guest: false,
+            guest_root: 0,
+            guest_entry: 0,
+            guest_user_sp: 0,
+            exit_code: 0,
+            wrote: 0,
+            syscalls: 0,
+            faults: 0,
+            last_cause: 0,
+            last_stval: 0,
         }
     }
 }
@@ -112,6 +150,11 @@ pub struct Sched {
     pub cur: i32,
     pub idle_sp: u64,
     pub ticks: u64,
+    /// Ticks taken while a U-mode task was running: the direct proof that the
+    /// timer interrupts the guest, not just the interpreter.
+    pub user_ticks: u64,
+    /// Times the scheduler actually handed the CPU to a different task.
+    pub switches: u64,
     pub preemptions: u64,
     pub misses: u64,
     pub failed: bool,
@@ -145,6 +188,8 @@ impl Sched {
             cur: -1,
             idle_sp: 0,
             ticks: 0,
+            user_ticks: 0,
+            switches: 0,
             preemptions: 0,
             misses: 0,
             failed: false,
@@ -186,6 +231,52 @@ impl Sched {
             sp: sp as u64,
             spawn_tick: crate::trap::now(),
             budget_ms: deadline_ms,
+            ..Task::empty()
+        };
+        self.n += 1;
+        Ok((i + 1) as u64)
+    }
+
+    /// Spawn a U-mode task: load an ELF into its own range of the guest
+    /// window, build its Sv39 address space, and create a frame that returns
+    /// to U-mode with the timer live. The task shares EDF, MAX_TASKS and the
+    /// keep/cancel/retry policies with S-mode tasks.
+    pub fn spawn_guest(
+        &mut self,
+        name: &str,
+        deadline_ms: u64,
+        elf: &[u8],
+        guest_stack_top: u64,
+    ) -> Result<u64, &'static str> {
+        if self.n == MAX_TASKS {
+            return Err("ENOSPC: task table full");
+        }
+        let bytes = name.as_bytes();
+        if bytes.len() > 16 {
+            return Err("ENAMETOOLONG: task name over 16 bytes");
+        }
+        let i = self.n;
+        unsafe {
+            let base = &mut *core::ptr::addr_of_mut!(STACKS);
+            core::ptr::write_volatile(base[i].0.as_mut_ptr() as *mut u64, CANARY);
+        }
+        let prep = crate::user::prepare(elf, guest_stack_top)?;
+        let user_sp = guest_stack_top - 16;
+        let frame = crate::user::new_guest_frame(stack_top(i), prep.entry, user_sp);
+        let mut nm = [0u8; 16];
+        nm[..bytes.len()].copy_from_slice(bytes);
+        self.tasks[i] = Task {
+            name: nm,
+            name_len: bytes.len() as u8,
+            deadline_ms,
+            func: Val::Nil,
+            sp: frame as u64,
+            spawn_tick: crate::trap::now(),
+            budget_ms: deadline_ms,
+            is_guest: true,
+            guest_root: prep.root,
+            guest_entry: prep.entry,
+            guest_user_sp: user_sp,
             ..Task::empty()
         };
         self.n += 1;
@@ -285,6 +376,8 @@ impl Sched {
         // A broken contract is a decision, not a statistic. At the tick where
         // the deadline has passed: cancel the task, or give it one retry with a
         // bigger budget. "keep" (the default) only counts it and lets it run.
+        // For a guest, cancel gives the page table and window pages back; retry
+        // rebuilds a fresh U-mode frame on the same kernel stack.
         if self.cur >= 0 {
             let i = self.cur as usize;
             let t = self.tasks[i];
@@ -292,13 +385,30 @@ impl Sched {
                 if self.policy == POLICY_CANCEL {
                     self.tasks[i].cancelled = true;
                     self.cancelled += 1;
+                    if t.is_guest && t.guest_root != 0 {
+                        crate::mmu::switch_to_kernel();
+                        self.tasks[i].guest_root = 0;
+                        crate::user::release_guest(t.guest_root);
+                    }
                 } else if self.policy == POLICY_RETRY && !t.retried {
-                    #[allow(function_casts_as_integer)]
-                    // fresh frame on a fresh stack top: the old context is
-                    // abandoned, so one stack per task is still enough
-                    let entry: usize = task_entry as usize;
-                    let sp = crate::trap::new_task_frame(stack_top(i), entry);
-                    self.tasks[i].sp = sp as u64;
+                    if t.is_guest {
+                        let sp =
+                            crate::user::new_guest_frame(stack_top(i), t.guest_entry, t.guest_user_sp);
+                        self.tasks[i].sp = sp as u64;
+                        self.tasks[i].exit_code = 0;
+                        self.tasks[i].wrote = 0;
+                        self.tasks[i].syscalls = 0;
+                        self.tasks[i].faults = 0;
+                        self.tasks[i].last_cause = 0;
+                        self.tasks[i].last_stval = 0;
+                    } else {
+                        #[allow(function_casts_as_integer)]
+                        // fresh frame on a fresh stack top: the old context is
+                        // abandoned, so one stack per task is still enough
+                        let entry: usize = task_entry as usize;
+                        let sp = crate::trap::new_task_frame(stack_top(i), entry);
+                        self.tasks[i].sp = sp as u64;
+                    }
                     self.tasks[i].retried = true;
                     self.tasks[i].budget_ms = t.budget_ms.saturating_mul(8);
                     self.tasks[i].started = 0;
@@ -311,8 +421,15 @@ impl Sched {
 
         let next = self.pick(now);
         if next < 0 {
+            if self.cur >= 0 {
+                self.switches += 1;
+            }
             self.cur = -1;
+            crate::mmu::switch_to_kernel();
             return self.idle_sp;
+        }
+        if self.cur != next {
+            self.switches += 1;
         }
         if self.cur >= 0 && self.cur != next {
             self.by_deadline += 1;
@@ -320,11 +437,20 @@ impl Sched {
         self.cur = next;
         let ni = next as usize;
         if self.tasks[ni].started == 0 {
-            self.tasks[ni].started = now;
+            let st = now;
+            self.tasks[ni].started = st;
             if self.n_started < MAX_TASKS {
                 self.start_order[self.n_started] = next as i8;
                 self.n_started += 1;
             }
+        }
+        // Address space follows the task: a guest runs on its own Sv39 table
+        // (kernel identity map S-only, its pages U=1), an S-mode task on the
+        // kernel table.
+        if self.tasks[ni].is_guest && self.tasks[ni].guest_root != 0 {
+            crate::mmu::switch_to_guest(self.tasks[ni].guest_root);
+        } else {
+            crate::mmu::switch_to_kernel();
         }
         self.tasks[ni].sp
     }
@@ -506,6 +632,8 @@ fn commit_report(k: &Kernel) -> Result<u64, &'static str> {
         let t = s.tasks[i];
         let verdict = if t.cancelled {
             "cancelled"
+        } else if t.is_guest && t.finished && t.exit_code == -2 {
+            "faulted"
         } else if t.missed {
             "missed"
         } else if t.retried {

@@ -23,4 +23,24 @@ if ! grep -q "PASS the guest's store to 0x80200000 trapped" "$LOG"; then
     echo "FAILED: isolation proof section missing or failed" >&2
     exit 1
 fi
-echo "OK: booted, self-test passed (including guest isolation)"
+# M2 gate: the timer must trap out of U-mode, a spinning guest must be
+# preempted, the hello guest must exit under the scheduler, and the hostile
+# guest must fault while the kernel survives and releases every page.
+for proof in \
+    "PASS the timer trapped from U-mode and the kernel kept ticking" \
+    "PASS the busy U-mode guest was interrupted by the timer more than once" \
+    "PASS the scheduler switched contexts between U-mode tasks and the S-mode task" \
+    "PASS the hello guest exited normally with its own exit code and counters" \
+    "PASS the infinite U-mode loop was stopped at its deadline (cancel)" \
+    "PASS the hostile guest trapped (store page fault) without taking the kernel down" \
+    "PASS all guest page tables and window pages were released" \
+    "PASS a new guest reuses the released page range and exits normally (no leak)"
+do
+    if ! grep -q "$proof" "$LOG"; then
+        echo "FAILED: preemption proof missing: $proof" >&2
+        echo "--- qemu output (tail) ---" >&2
+        tail -40 "$LOG" >&2
+        exit 1
+    fi
+done
+echo "OK: booted, self-test passed (including guest isolation and U-mode preemption)"

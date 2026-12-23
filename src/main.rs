@@ -651,6 +651,9 @@ fn checks(k: &Kernel) -> u32 {
         "the guest's run is published as a generation",
         k.img.generation() == gen0 + 1,
     );
+    serial::write_str("  timer ticks taken in U-mode during the guest: ");
+    serial::write_num(user::guest_ticks() as i64);
+    serial::write_str("\n");
     serial::write_str("  root now: ");
     let _ = eval_str(k, "(print (root))");
     serial::write_str("\n");
@@ -698,6 +701,147 @@ fn checks(k: &Kernel) -> u32 {
             c.check("the hostile guest ran and trapped", false);
         }
     }
+
+    serial::write_str("\n[12] U-mode preemption: timer in U-mode, context switch, EDF over processes\n");
+    sched::reset();
+    let _ = eval_str(k, "(policy 'cancel)");
+    let spin_elf: &[u8] = include_bytes!("../assets/spin.elf");
+    let hello_elf: &[u8] = include_bytes!("../assets/hello.elf");
+    let bad_elf: &[u8] = include_bytes!("../assets/bad.elf");
+    let base_pool = mmu::pool_used();
+    let g1 = sched::sched().spawn_guest("spin", 2, spin_elf, 0x8480_0000);
+    let g2 = sched::sched().spawn_guest("hello", 50, hello_elf, 0x8500_0000);
+    let g3 = sched::sched().spawn_guest("bad", 100, bad_elf, 0x84e0_0000);
+    let sp4 = eval_str(k, r#"(spawn "kern" 200 (lambda () (fib 8)))"#);
+    c.check(
+        "three U-mode guests and one S-mode task fit MAX_TASKS=4",
+        g1.is_ok() && g2.is_ok() && g3.is_ok() && sp4.is_ok() && sched::sched().n == 4,
+    );
+    let ran = eval_str(k, "(sched-run)");
+    {
+        let s = sched::sched();
+        c.check(
+            "the mixed preemptive run finished without error",
+            ran.is_ok() && !s.failed,
+        );
+        c.check(
+            "no task stack ran into the scheduler (canary intact)",
+            sched::stacks_intact(),
+        );
+        c.check(
+            "the timer trapped from U-mode and the kernel kept ticking",
+            s.user_ticks > 0 && s.ticks >= s.user_ticks,
+        );
+        c.check(
+            "the busy U-mode guest was interrupted by the timer more than once",
+            s.tasks[0].is_guest && s.tasks[0].slices > 1,
+        );
+        c.check(
+            "the scheduler switched contexts between U-mode tasks and the S-mode task",
+            s.switches >= 2 && s.n_started == 4 && s.start_order[0] == 0 && s.start_order[1] == 1,
+        );
+        c.check(
+            "EDF ran the guests by deadline, then the S-mode task",
+            s.start_order[2] == 2 && s.start_order[3] == 3 && s.by_deadline >= 1,
+        );
+        c.check(
+            "the hello guest exited normally with its own exit code and counters",
+            s.tasks[1].is_guest
+                && s.tasks[1].finished
+                && !s.tasks[1].cancelled
+                && s.tasks[1].exit_code == 7
+                && s.tasks[1].wrote == 69
+                && s.tasks[1].syscalls == 3,
+        );
+        c.check(
+            "the infinite U-mode loop was stopped at its deadline (cancel)",
+            s.tasks[0].cancelled && !s.tasks[0].finished && s.cancelled == 1,
+        );
+        c.check(
+            "the hostile guest trapped (store page fault) without taking the kernel down",
+            s.tasks[2].finished
+                && s.tasks[2].exit_code == -2
+                && s.tasks[2].faults == 1
+                && s.tasks[2].last_cause == 15
+                && s.tasks[2].last_stval == 0x8020_0000
+                && mmu::mode() == 8,
+        );
+        c.check(
+            "the S-mode task still ran under the same EDF scheduler",
+            !s.tasks[3].is_guest
+                && s.tasks[3].finished
+                && !s.tasks[3].missed
+                && s.tasks[3].runs == 1,
+        );
+        c.check(
+            "all guest page tables and window pages were released",
+            mmu::pool_used() == base_pool
+                && base_pool == mmu::kernel_pages()
+                && user::live_guest_pages() == 0,
+        );
+        c.check(
+            "the report generation names the cancel and the guest fault",
+            verdict_count(k, "cancelled") == 1 && verdict_count(k, "faulted") == 1,
+        );
+        let mut gi = 0;
+        while gi < s.n {
+            let t = s.tasks[gi];
+            serial::write_str("  ");
+            serial::write_str(t.name());
+            serial::write_str(if t.is_guest { " (U-mode)" } else { " (S-mode)" });
+            serial::write_str(": promised ");
+            serial::write_num(t.deadline_ms as i64);
+            serial::write_str(" ms, ");
+            serial::write_num(t.slices as i64);
+            serial::write_str(" slices, exit ");
+            serial::write_num(t.exit_code as i64);
+            serial::write_str(if t.cancelled {
+                " -> CANCELLED\n"
+            } else if t.is_guest && t.finished && t.exit_code == -2 {
+                " -> FAULTED\n"
+            } else if t.missed {
+                " -> MISSED\n"
+            } else {
+                " -> kept\n"
+            });
+            gi += 1;
+        }
+        serial::write_str("  timer ticks: ");
+        serial::write_num(s.ticks as i64);
+        serial::write_str(", from U-mode: ");
+        serial::write_num(s.user_ticks as i64);
+        serial::write_str(", context switches: ");
+        serial::write_num(s.switches as i64);
+        serial::write_str(", page-table pool: ");
+        serial::write_num(mmu::pool_used() as i64);
+        serial::write_str("/");
+        serial::write_num(mmu::pool_capacity() as i64);
+        serial::write_str(" used, window pages live: ");
+        serial::write_num(user::live_guest_pages() as i64);
+        serial::write_str(", released so far: ");
+        serial::write_num(user::released_pages() as i64);
+        serial::write_str("\n");
+    }
+    // No leak: after release, the same address range is usable again.
+    sched::reset();
+    let _ = eval_str(k, "(policy 'keep)");
+    let again = sched::sched().spawn_guest("hello2", 50, hello_elf, 0x8500_0000);
+    let ran1 = eval_str(k, "(sched-run)");
+    {
+        let s = sched::sched();
+        c.check(
+            "a new guest reuses the released page range and exits normally (no leak)",
+            again.is_ok()
+                && ran1.is_ok()
+                && s.tasks[0].is_guest
+                && s.tasks[0].finished
+                && s.tasks[0].exit_code == 7
+                && mmu::pool_used() == mmu::kernel_pages()
+                && user::live_guest_pages() == 0,
+        );
+    }
+    let _ = eval_str(k, "(policy 'keep)");
+    serial::write_str("  reuse: a second hello in the same window range after release\n");
 
     c.failed
 }

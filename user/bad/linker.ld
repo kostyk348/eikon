@@ -2,7 +2,7 @@
 ENTRY(_start)
 SECTIONS
 {
-    . = 0x84000000;
+    . = 0x84c00000;
     .text : { *(.text.entry) *(.text*) }
     .rodata : { *(.rodata*) }
     .data : { *(.data*) }

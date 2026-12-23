@@ -1,73 +1,5 @@
-
-OpenSBI v1.7
-   ____                    _____ ____ _____
-  / __ \                  / ____|  _ \_   _|
- | |  | |_ __   ___ _ __ | (___ | |_) || |
- | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
- | |__| | |_) |  __/ | | |____) | |_) || |_
-  \____/| .__/ \___|_| |_|_____/|____/_____|
-        | |
-        |_|
-
-Platform Name               : riscv-virtio,qemu
-Platform Features           : medeleg
-Platform HART Count         : 1
-Platform IPI Device         : aclint-mswi
-Platform Timer Device       : aclint-mtimer @ 10000000Hz
-Platform Console Device     : uart8250
-Platform HSM Device         : ---
-Platform PMU Device         : ---
-Platform Reboot Device      : syscon-reboot
-Platform Shutdown Device    : syscon-poweroff
-Platform Suspend Device     : ---
-Platform CPPC Device        : ---
-Firmware Base               : 0x80000000
-Firmware Size               : 317 KB
-Firmware RW Offset          : 0x40000
-Firmware RW Size            : 61 KB
-Firmware Heap Offset        : 0x46000
-Firmware Heap Size          : 37 KB (total), 2 KB (reserved), 11 KB (used), 23 KB (free)
-Firmware Scratch Size       : 4096 B (total), 1400 B (used), 2696 B (free)
-Runtime SBI Version         : 3.0
-Standard SBI Extensions     : time,rfnc,ipi,base,hsm,srst,pmu,dbcn,fwft,legacy,dbtr,sse
-Experimental SBI Extensions : none
-
-Domain0 Name                : root
-Domain0 Boot HART           : 0
-Domain0 HARTs               : 0*
-Domain0 Region00            : 0x0000000000100000-0x0000000000100fff M: (I,R,W) S/U: (R,W)
-Domain0 Region01            : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
-Domain0 Region02            : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
-Domain0 Region03            : 0x0000000080040000-0x000000008004ffff M: (R,W) S/U: ()
-Domain0 Region04            : 0x0000000080000000-0x000000008003ffff M: (R,X) S/U: ()
-Domain0 Region05            : 0x000000000c400000-0x000000000c5fffff M: (I,R,W) S/U: (R,W)
-Domain0 Region06            : 0x000000000c000000-0x000000000c3fffff M: (I,R,W) S/U: (R,W)
-Domain0 Region07            : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
-Domain0 Next Address        : 0x0000000080200000
-Domain0 Next Arg1           : 0x0000000087e00000
-Domain0 Next Mode           : S-mode
-Domain0 SysReset            : yes
-Domain0 SysSuspend          : yes
-
-Boot HART ID                : 0
-Boot HART Domain            : root
-Boot HART Priv Version      : v1.12
-Boot HART Base ISA          : rv64imafdch
-Boot HART ISA Extensions    : sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,svadu
-Boot HART PMP Count         : 16
-Boot HART PMP Granularity   : 2 bits
-Boot HART PMP Address Bits  : 54
-Boot HART MHPM Info         : 16 (0x0007fff8)
-Boot HART Debug Triggers    : 2 triggers
-Boot HART MIDELEG           : 0x0000000000001666
-Boot HART MEDELEG           : 0x0000000000f4b509
-
-eikon 0.1.0 - a homoiconic kernel
-the image is the program; the program is the image
-hart 0, riscv64, no mmu, no allocator, no crates
-virtio-blk: 8192 sectors
-image restored from disk: generation 1
-
+   Compiling eikon v0.1.0 (/home/lain/.hermes/profiles/libraressa/workspace/repos/eikon)
+    Finished `release` profile [optimized] target(s) in 1.73s
 === boot self-test ===
 
 [1] the image is text, and text is the image
@@ -106,24 +38,22 @@ image restored from disk: generation 1
   PASS a forged handle is refused
 
 [6] speed: tree-walk against bytecode, same forms
-  control: one (fib 12) without rewind: 1938 us (correct)
+  control: one (fib 12) without rewind: 1633 us (correct)
   PASS tree-walk (fib 12) = 144
   PASS bytecode (fib 12) = 144
   (fib 12) x50 = 23k calls
-    tree-walk : 94 ms, 245984 calls/s
-    bytecode  : 38 ms, 604555 calls/s
+    tree-walk : 77 ms, 300929 calls/s
+    bytecode  : 34 ms, 683078 calls/s
   (+ 1 2) x20000
-    tree-walk : 1529203 forms/s
-    bytecode  : 2024107 forms/s
-  ratio: 132% of the tree-walk time
+    tree-walk : 2139609 forms/s
+    bytecode  : 2406507 forms/s
+  ratio: 112% of the tree-walk time
   PASS bytecode is faster on call-heavy code
   PASS bytecode stays within 20% on a one-form workload
 
 [7] the image on disk: generations survive a reboot
-  disk capacity: 8192 sectors
-  PASS the root form is written to the disk
-  PASS the image reads back and parses
-  PASS what came back is what was saved
+  SKIP no block device (add: -drive file=disk.img,format=raw,if=none,id=d0 \
+       -device virtio-blk-device,drive=d0)
 
 [8] deadlines: the scheduler picks by promise, not by turn
   PASS three tasks spawned, each with its own stack
@@ -135,24 +65,24 @@ image restored from disk: generation 1
   PASS the tight task was preempted more than once
   PASS a task that can no longer make its deadline yields to one that can
   PASS one broken promise, counted and named
-  edge: promised 4 ms, took 2 ms in 2 slices -> kept
-  tight: promised 12 ms, took 28 ms in 21 slices -> MISSED
-  loose: promised 300 ms, took 5 ms in 5 slices -> kept
+  edge: promised 4 ms, took 1 ms in 1 slices -> kept
+  tight: promised 12 ms, took 23 ms in 17 slices -> MISSED
+  loose: promised 300 ms, took 4 ms in 4 slices -> kept
   order started: edge -> tight -> loose
   order finished: edge -> loose -> tight
-  timer ticks: 32, context switches: 28, decisions by deadline: 3
+  timer ticks: 26, context switches: 22, decisions by deadline: 3
   PASS cancel: a task that missed is stopped, not just counted
   PASS cancel: it was dropped close to its deadline, not after finishing
   PASS cancel: the outcome was published as a generation
   PASS retry: the task ran twice - the second time with a bigger budget
   PASS retry: the second budget was enough, so the promise was kept
   PASS retry: the report says so, and it is readable as a form
-  last report (the root, printed): (report (t 0 retried 8 5 5))
+  last report (the root, printed): (report (t 0 retried 8 4 3))
 
 
 [9] what the machine is made of
-  generations 8 (root 9, parent index 6), capabilities 1
-  cons cells 32656, symbols 34, closures 11, code blocks 16, constants 53
+  generations 6 (root 7, parent index 4), capabilities 1
+  cons cells 32910, symbols 34, closures 11, code blocks 16, constants 53
 
 [10] a guest: a static Linux-ABI ELF in U-mode
   elf: 2 segments, 123 bytes, entry 2214592512
@@ -163,12 +93,51 @@ second syscall, same context
   PASS the guest's exit code came back to the kernel
   PASS every syscall was served by the kernel
   PASS the guest's run is published as a generation
+  timer ticks taken in U-mode during the guest: 0
   root now: (guest syscalls 3 exit 7 elf 5696)
 
+
+[11] isolation: Sv39 stops a guest that writes outside its window
+  PASS satp is in Sv39 mode (8) with the kernel page table
+
+guest faulted: scause=15, sepc=2227175430, stval=2149580800
+  hostile guest: exit=-2, faults=1, scause=15, stval=2149580800
+  PASS the guest's store to 0x80200000 trapped (store page fault, stval=0x80200000)
+  PASS the kernel's own code at 0x80200000 is unchanged
+  PASS the kernel is alive on its own page table after the trap
+
+[12] U-mode preemption: timer in U-mode, context switch, EDF over processes
+  PASS three U-mode guests and one S-mode task fit MAX_TASKS=4
+busy guest: spinning in U-mode
+hello from a Linux ELF, served by eikon
+second syscall, same context
+
+guest faulted: task 2, scause=15, sepc=2227175430, stval=2149580800
+  PASS the mixed preemptive run finished without error
+  PASS no task stack ran into the scheduler (canary intact)
+  PASS the timer trapped from U-mode and the kernel kept ticking
+  PASS the busy U-mode guest was interrupted by the timer more than once
+  PASS the scheduler switched contexts between U-mode tasks and the S-mode task
+  PASS EDF ran the guests by deadline, then the S-mode task
+  PASS the hello guest exited normally with its own exit code and counters
+  PASS the infinite U-mode loop was stopped at its deadline (cancel)
+  PASS the hostile guest trapped (store page fault) without taking the kernel down
+  PASS the S-mode task still ran under the same EDF scheduler
+  PASS all guest page tables and window pages were released
+  PASS the report generation names the cancel and the guest fault
+  spin (U-mode): promised 2 ms, 2 slices, exit 0 -> CANCELLED
+  hello (U-mode): promised 50 ms, 0 slices, exit 7 -> kept
+  bad (U-mode): promised 100 ms, 0 slices, exit -2 -> FAULTED
+  kern (S-mode): promised 200 ms, 1 slices, exit 0 -> kept
+  timer ticks: 5, from U-mode: 2, context switches: 5, page-table pool: 3/32 used, window pages live: 0, released so far: 13
+hello from a Linux ELF, served by eikon
+second syscall, same context
+  PASS a new guest reuses the released page range and exits normally (no leak)
+  reuse: a second hello in the same window range after release
 
 === PASS (failures: 0) ===
 
 root is generation 10
 
 eikon repl. type forms; (quit) leaves.
-> qemu-system-riscv64: terminating on signal 15 from pid 20702 (timeout)
+> qemu-system-riscv64: terminating on signal 15 from pid 494 (timeout)
