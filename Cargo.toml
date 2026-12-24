@@ -3,7 +3,7 @@ name = "eikon"
 version = "0.1.0"
 edition = "2021"
 description = "A homoiconic kernel: code, data and state are the same form"
-license = "MIT"
+license-file = "LICENSE"
 publish = false
 
 [[bin]]
