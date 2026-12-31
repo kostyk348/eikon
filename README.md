@@ -1,3 +1,9 @@
+<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="eikon icon"></p>
+
+<p align="center"><img src="docs/banner.svg" alt="eikon" width="100%"></p>
+
+<p align="center"><img src="docs/badge-rust.svg" alt="rust 0.1.0"> <img src="docs/badge-version.svg" alt="version 0.1.0"> <img src="docs/badge-license.svg" alt="MIT"> <img src="docs/badge-tests.svg" alt="tests 65 checks"> <img src="docs/badge-stack.svg" alt="riscv64 · qemu"></p>
+
 # eikon
 
 **Гомоиконичное ядро: образ — это программа, программа — это образ.**
